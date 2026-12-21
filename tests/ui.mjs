@@ -24,7 +24,10 @@ const areas = {}, calls = [], storage = new Map()
 const handle = 'volatile', cwd = '/project', sessionId = 'native-id', model = 'other'
 const preferred = 'gemini-4-neon-high'
 let busy = false, permission = null, fail = true, events = []
-mod.exports.default.register({ storage, register: c => areas[c.area] = c,
+const clipboard = []
+const swarm = { name: 'swarm', description: 'Delegate tasks', hint: '<task>' }
+let commands = [{ name: 'help', description: 'Show help', hint: '' }, swarm]
+mod.exports.default.register({ storage, os: { writeClipboard: async text => clipboard.push(text) > 1 }, register: c => areas[c.area] = c,
   async rest(route, { method, body }) {
     calls.push({ route, method, body })
     if (route === '/open') return { handle, sessionId, model, models: [model, preferred].map(id => ({ id, name: id })) }
@@ -38,7 +41,7 @@ mod.exports.default.register({ storage, register: c => areas[c.area] = c,
         events.push({ type: 'text', text: 'lo' })
         permission = { id: 'a', title: 'Write', detail: '<img src=x>' }
       }
-      return { events: events.slice(body.since), cursor: events.length, permission, busy, model }
+      return { commands, events: events.slice(body.since), cursor: events.length, permission, busy, model }
     }
     if (route === '/permission') permission = body.allow ? { ...permission, id: 'b', title: 'Read' } : null
     if (route === '/cancel') busy = false
@@ -89,6 +92,88 @@ await click('Deny')
 assert.deepEqual(bodies('/permission'), [{ handle, id: 'a', allow: true }, { handle, id: 'b', allow: false }])
 await click('Cancel')
 assert.deepEqual(bodies('/cancel'), [{ handle }])
+const press = (key, target = $('textarea')) => act(async () => {
+  target.dispatchEvent(new window.KeyboardEvent('keydown', { key, bubbles: true }))
+})
+const enter = () => press('Enter')
+const poll = async () => {
+  await act(async () => { await client.refetchQueries({ type: 'active' }) })
+  await tick(20)
+}
+const raw = '/swarm unexpected\n<img src=x>\n!run'
+events.push({ type: 'output', title: 'Build <img>', text: raw }, { type: 'plan', text: 'Plan steps' },
+  { type: 'worker', text: 'Worker A' }, { type: 'diff', title: 'Changes', text: '+new' })
+await poll()
+await fill('textarea', '/')
+assert.equal($('[aria-label="Slash commands"] button').textContent, '/swarm')
+assert.match($('[aria-label="Slash commands"]').textContent, /Delegate tasks.*<task>/)
+await press('ArrowDown')
+assert.equal(document.activeElement, btn('/swarm'))
+await press('ArrowDown', document.activeElement)
+assert.equal(document.activeElement, btn('/help'))
+await press('Escape', document.activeElement)
+assert.equal(document.activeElement, $('textarea'))
+await fill('textarea', '/sw')
+assert(!btn('/help'))
+await click('/swarm')
+assert.equal($('textarea').value, '/swarm ')
+await fill('textarea', '  /swarm first\n<task> second')
+await enter()
+assert(btn('Review command').disabled && !btn('Confirm and send'))
+const full = '/swarm first <task> second'
+await fill('textarea', full)
+await enter()
+assert.equal($('[aria-label="Confirm command"] pre').textContent, full)
+await enter()
+await fill('textarea', full + ' changed')
+await fill('textarea', full)
+assert(!btn('Confirm and send'))
+await click('Review command')
+await fill('select', preferred)
+assert(!btn('Confirm and send'))
+await fill('select', model)
+await click('Review command')
+commands = commands.slice(0, 1)
+await poll()
+assert(!btn('Confirm and send'))
+assert(btn('Review command').disabled)
+await enter()
+commands = [...commands, swarm]
+await poll()
+assert(!btn('Confirm and send'))
+await fill('textarea', '\u0085/unknown')
+await enter()
+assert(btn('Review command').disabled)
+await fill('textarea', '/help')
+await enter()
+await click('Cancel')
+assert(!btn('Confirm and send'))
+await enter()
+await click('Output')
+assert.equal(document.querySelectorAll('details').length, 5)
+assert.equal($('img'), null)
+const search = '[aria-label="Search output"]'
+await fill(search, 'DIFF')
+assert.equal($('details pre').textContent, '+new')
+await fill(search, 'missing')
+assert.equal($('details'), null)
+await fill(search, 'unexpected')
+assert.equal($('details pre').textContent, raw)
+await fill(search, 'BUILD')
+await click($('summary'))
+await click('Copy')
+assert.match($('[aria-label="Output history"]').textContent, /Could not copy/)
+await click('Copy')
+assert.deepEqual(clipboard, [raw, raw])
+await click('Quote in message')
+assert(!btn('Confirm and send'))
+assert.equal($('textarea').value, 'Referenced output:\n> /swarm unexpected\n> <img src=x>\n> !run\n\n/help')
+assert.equal(document.activeElement, $('textarea'))
+assert.equal(bodies('/send').length, 2)
+await fill('textarea', full)
+await click('Review command')
+await click('Confirm and send')
+assert.deepEqual(bodies('/send').slice(2), [{ handle, model, text: full, confirmed: true }])
 await click('Close session')
 await fill('input', '/other')
 assert(!btn('Resume native-id'))

@@ -95,11 +95,72 @@ function append(previous, events) {
   return rows
 }
 
+const labels = { user: 'You', text: 'Antigravity', tool: 'Tool', status: 'Status', error: 'Error',
+  output: 'Output', diff: 'Diff', plan: 'Plan', worker: 'Worker' }
+const preview = { whiteSpace: 'pre-wrap', overflow: 'auto', maxHeight: '25vh', userSelect: 'text', margin: '8px 0' }
+
+function Output({ ctx, events, quote, locked }) {
+  const [search, filter] = useState('')
+  const [notice, notify] = useState('')
+  const query = search.trim().toLowerCase()
+  const matches = events.map((event, index) => ({ ...event, index }))
+    .filter(({ type, title, text }) => type !== 'user' && type !== 'text' &&
+      [type, title, text].some(value => value?.toLowerCase().includes(query))).reverse()
+  async function copy(text) {
+    try {
+      const ok = await ctx.os.writeClipboard(text)
+      notify(ok ? 'Copied' : 'Could not copy output')
+    } catch { notify('Could not copy output') }
+  }
+  return h('section', { 'aria-label': 'Output history', style: { display: 'flex', flexDirection: 'column', gap: 8, flex: 1, minHeight: 160 } },
+    h(Input, { type: 'search', 'aria-label': 'Search output', placeholder: 'Search by type, title or content',
+      value: search, onChange: e => { filter(e.target.value); notify('') } }),
+    h('div', { role: 'status', style: muted }, matches.length ? `${matches.length} results · Newest first` :
+      query ? 'No matching output' : 'Tool activity and output will appear here.', notice && ` · ${notice}`),
+    h('div', { style: { overflow: 'auto' } }, matches.map(({ type, title, text, index }) =>
+      h('details', { key: index, style: { ...panel, marginBottom: 8 } },
+        h('summary', { style: { cursor: 'pointer' } }, h('strong', null, labels[type] || type),
+          h('span', { style: muted }, ' · ', title || text.split('\n', 1)[0].slice(0, 90))),
+        h('pre', { style: preview, tabIndex: 0 }, text),
+        h('div', { style: row }, button('Quote in message', () => quote(text), locked), button('Copy', () => copy(text)))))))
+}
+
+function Commands({ commands, draft, insert, locked, picker, composer }) {
+  const prefix = draft.trimStart().slice(1).toLowerCase()
+  const matches = commands.filter(c => c.name.toLowerCase().startsWith(prefix))
+    .sort((a, b) => Number(b.name === 'swarm') - Number(a.name === 'swarm') || a.name.localeCompare(b.name))
+  if (!matches.length) return null
+  return h('section', { ref: picker, 'aria-label': 'Slash commands', onKeyDown: e => {
+    if (!['ArrowUp', 'ArrowDown', 'Escape'].includes(e.key)) return
+    e.preventDefault()
+    const buttons = [...picker.current.querySelectorAll('button')]
+    const index = buttons.indexOf(e.target) + (e.key === 'ArrowDown' ? 1 : -1)
+    if (e.key === 'Escape' || index < 0) composer.current.focus()
+    else buttons[index % buttons.length].focus()
+  }, style: { ...panel, maxHeight: '24vh', overflow: 'auto', flexShrink: 0 } },
+    h('div', { style: muted }, '↓ to browse · Enter to insert · Esc to return'),
+    matches.map(({ name, description, hint }) => h('div', { key: name, style: { ...row, marginTop: 8 } },
+      button(`/${name}`, () => insert(`/${name} `), locked),
+      h('div', { style: { flex: '1 1 180px' } }, description, hint && h('div', { style: muted }, hint)))))
+}
+
 function Chat({ ctx, session, cwd, pending }) {
   const { handle, models, sessionId } = session
   const [model, choose] = useState(models.some(m => m.id === preferred) ? preferred : models.some(m => m.id === 'gemini-4-neon') ? 'gemini-4-neon' : session.model || models[0]?.id)
   const [effort, setEffort] = useState(session.levels?.includes('high') ? 'high' : session.effort)
-  const [draft, edit] = useState('')
+  const [draft, setDraft] = useState('')
+  const [review, setReview] = useState(null)
+  const [output, showOutput] = useState(false)
+  const composer = useRef(null)
+  const picker = useRef(null)
+  function edit(value) {
+    setReview(null)
+    setDraft(value)
+  }
+  function insert(value) {
+    edit(value)
+    composer.current.focus()
+  }
   const [events, setEvents] = useState([])
   const [error, setError] = useState('')
   const [acting, setActing] = useState(false)
@@ -119,15 +180,24 @@ function Chat({ ctx, session, cwd, pending }) {
         cursor.current = next.cursor
         if (next.events.length) setEvents(old => append(old, next.events))
       }
-      return { busy: next.busy, permission: next.permission, model: next.model }
+      return { busy: next.busy, permission: next.permission, model: next.model, commands: next.commands ?? [] }
     }
   })
-  useEffect(() => { if (follow.current) log.current.scrollTop = log.current.scrollHeight }, [events])
+  useEffect(() => { if (!output && follow.current) log.current.scrollTop = log.current.scrollHeight }, [events, output])
 
   const permission = state.data?.permission
   const busy = state.data?.busy || !!permission
   const locked = acting || pending
-  const ready = !locked && !busy && state.isSuccess && !!model && !!draft.trim()
+  const commands = state.data?.commands ?? []
+  // Include the extra whitespace accepted by Python's lstrip at the send boundary.
+  const token = draft.replace(/^[\s\u001c-\u001f\u0085]+/, '').split(/\s/, 1)[0]
+  const slash = token.startsWith('/')
+  const command = slash && commands.find(c => `/${c.name}` === token)
+  const invalid = slash && command && (!draft.startsWith('/') || /[\p{C}\p{Zl}\p{Zp}]/u.test(draft) || /^\/\S+ +[!\/]/.test(draft))
+  const ready = !locked && !busy && state.isSuccess && !!model && !!token && (!slash || (!!command && !invalid))
+  const reviewing = ready && command && review?.command === command && review.text === draft &&
+    review.model === model && review.effort === effort
+  useEffect(() => { if (!reviewing) setReview(null) }, [reviewing])
   async function act(route, payload = {}) {
     if (locked) return
     setActing(true)
@@ -139,26 +209,61 @@ function Chat({ ctx, session, cwd, pending }) {
     } catch (e) { setError(message(e)) }
     finally { setActing(false) }
   }
-  const send = () => ready && act('/send', { model, text: draft, ...(model === 'gemini-4-neon' && effort ? { effort } : {}) })
+  function send() {
+    if (!ready) return
+    if (slash) return setReview({ command, text: draft, model, effort })
+    submit()
+  }
+  function submit() {
+    if (!ready || (slash && !reviewing)) return
+    setReview(null)
+    return act('/send', { model, text: draft, ...(slash ? { confirmed: true } : {}),
+      ...(model === 'gemini-4-neon' && effort ? { effort } : {}) })
+  }
   const decide = allow => act('/permission', { id: permission.id, allow })
-  const labels = { user: 'You', text: 'Antigravity', tool: 'Tool', status: 'Status', error: 'Error' }
   return h('section', { style: { display: 'flex', flexDirection: 'column', gap: 12, flex: 1, minHeight: 300 } },
-    h('div', { style: muted }, cwd, ' · ', sessionId),
-    h('div', { role: 'log', ref: log, style: { flex: 1, overflow: 'auto', whiteSpace: 'pre-wrap' },
+    h('div', { style: row }, h('span', { style: { ...muted, flex: 1 } }, cwd, ' · ', sessionId),
+      h(Button, { type: 'button', variant: output ? 'default' : 'outline', 'aria-pressed': output,
+        onClick: () => showOutput(!output) }, 'Output')),
+    output && h(Output, { ctx, events, locked, quote: text => {
+      const quoted = text.split(/\r\n|[\r\n\u2028\u2029]/).map(line => `> ${line}`).join('\n')
+      insert(`Referenced output:\n${quoted}\n\n${draft}`)
+      showOutput(false)
+    } }),
+    h('div', { role: 'log', hidden: output, ref: log, style: { flex: 1, minHeight: 100, overflow: 'auto', whiteSpace: 'pre-wrap' },
       onScroll: ({ currentTarget: el }) => { follow.current = el.scrollHeight - el.scrollTop - el.clientHeight < 48 } },
-      events.map(({ type, text }, index) => h('article', { key: index, style: { marginBottom: 14, lineHeight: 1.55,
+      events.map(({ type, title, text }, index) => h('article', { key: index, style: { marginBottom: 14, lineHeight: 1.55,
         ...(type === 'user' ? { ...panel, marginLeft: '12%' } : {}),
         ...(['status', 'tool'].includes(type) ? muted : {}), ...(type === 'error' ? { color: 'var(--dt-destructive)' } : {}) } },
-        h('strong', { style: { ...muted, display: 'block' } }, labels[type]), text))),
+        h('strong', { style: { ...muted, display: 'block' } }, labels[type] || type, title && ` · ${title}`), text))),
     (error || state.error) && h('div', { role: 'alert', style: row }, error || message(state.error),
       state.error ? button('Retry', () => state.refetch(), locked) : button('Dismiss', () => setError(''))),
     permission && !state.error && h('aside', { key: permission.id, style: panel },
       h('strong', null, 'Permission requested · ', permission.title),
       h('pre', { style: { whiteSpace: 'pre-wrap', maxHeight: '20vh', overflow: 'auto' } }, permission.detail),
       h('div', { style: row }, button('Deny', () => decide(false), locked), button('Allow once', () => decide(true), locked))),
-    h(Textarea, { value: draft, disabled: locked, 'aria-label': 'Message', placeholder: 'Message Antigravity · Shift+Enter for a new line',
+    slash && !reviewing && !/\s/.test(draft.trimStart()) && commands.length > 0 &&
+      h(Commands, { commands, draft, insert, locked, picker, composer }),
+    slash && !command && state.isSuccess && h('div', { role: 'status', style: muted },
+      !commands.length ? 'No commands available' : commands.some(c => `/${c.name}`.startsWith(token))
+        ? 'Select a command to continue' : 'Unknown command. Type / to see available commands.'),
+    invalid && h('div', { role: 'alert' }, 'Use one line starting with / and plain text arguments.'),
+    command && h('div', { style: muted }, command.description, command.hint && ` · ${command.hint}`,
+      command.name === 'swarm' && ' · High quota use. Assign separate tasks and verify the combined result.'),
+    reviewing && h('section', { style: panel, 'aria-label': 'Confirm command' },
+      h('strong', null, 'Run this command in Antigravity?'),
+      h('pre', { style: preview, tabIndex: 0, autoFocus: true, 'aria-label': 'Full command draft' }, review.text),
+      h('div', { style: row }, button('Cancel', () => { setReview(null); composer.current.focus() }),
+        button('Confirm and send', submit, !ready, 'default'))),
+    h(Textarea, { ref: composer, value: draft, disabled: locked, 'aria-label': 'Message', placeholder: 'Message Antigravity · / for commands · Shift+Enter for a new line',
       onChange: e => edit(e.target.value), onKeyDown: e => {
-        if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) { e.preventDefault(); send() }
+        if (e.nativeEvent.isComposing) return
+        if (e.key === 'ArrowDown' && picker.current?.querySelector('button')) {
+          e.preventDefault()
+          picker.current.querySelector('button').focus()
+        }
+        if (e.key === 'Escape' && reviewing) setReview(null)
+        if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); send() }
       } }),
     h('div', { style: row }, h('select', { 'aria-label': 'Model', value: model, disabled: locked || busy,
       style: { ...panel, padding: 6, maxWidth: '70%', background: 'var(--background)', color: 'inherit' },
@@ -168,7 +273,7 @@ function Chat({ ctx, session, cwd, pending }) {
         style: { ...panel, padding: 6, background: 'var(--background)', color: 'inherit' },
         onChange: e => setEffort(e.target.value) }, session.levels.map(level => h('option', { key: level, value: level }, level))),
       h('span', { role: 'status', style: { ...muted, flex: 1 } }, busy ? permission ? 'Waiting for permission' : `Working · ${state.data.model}` : ''),
-      busy || state.error ? button('Cancel', () => act('/cancel'), locked) : button('Send', send, !ready, 'default')))
+      busy || state.error ? button('Cancel', () => act('/cancel'), locked) : !reviewing && button(slash ? 'Review command' : 'Send', send, !ready, 'default')))
 }
 
 export default {

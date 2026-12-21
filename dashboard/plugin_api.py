@@ -30,6 +30,7 @@ class Send(Handle):
     model: str = Field(min_length=1, max_length=256)
     effort: str | None = Field(None, max_length=32)
     text: str = Field(min_length=1, max_length=65536)
+    confirmed: bool = False
 
 
 class State(Handle):
@@ -49,6 +50,30 @@ LEASE = 20
 TURN = 1200
 
 
+def commands_from(items: object) -> dict[str, dict[str, str]]:
+    commands = {}
+    seen = {'shell', 'bang', 'schedule', 'goal'}
+    for item in objects(items):
+        name = item.get('name')
+        if not isinstance(name, str) or not re.fullmatch(r'[A-Za-z][A-Za-z0-9_-]{0,127}', name):
+            continue
+        key = name.lower()
+        if key in seen:
+            commands.pop(key, None)
+            continue
+        seen.add(key)
+        description = item.get('description')
+        spec = item.get('input')
+        hint = spec.get('hint') if isinstance(spec, dict) else ''
+        if isinstance(description, str) and isinstance(hint, str) and (spec is None or isinstance(spec, dict)):
+            commands[key] = dict(name=name, description=description, hint=hint)
+    return {cmd['name']: cmd for cmd in commands.values()}
+
+
+def objects(value: object) -> list[dict]:
+    return [v for v in value if isinstance(v, dict)] if isinstance(value, list) else []
+
+
 class Session:
     def __init__(self, resume):
         self.handle = secrets.token_urlsafe(32)
@@ -57,6 +82,9 @@ class Session:
         self.pending = self.permission = None
         self.rpc_id = self.cursor = self.size = 0
         self.events = deque()
+        self.commands: dict[str, dict[str, str]] = {}
+        self.early_commands = {}
+        self.tools: dict[str, tuple[bool, str]] = {}
         self.models = {}
         self.model = ''
         self.busy = self.cancelled = self.dead = False
@@ -68,14 +96,30 @@ class Session:
         self.timer = asyncio.get_running_loop().call_later(
             seconds, lambda: asyncio.create_task(self.close()))
 
-    def event(self, kind, text):
+    def event(self, kind: str, text: object, title: str = "") -> None:
         if not isinstance(text, str) or not text:
             return
         self.cursor += 1
-        self.events.append({'type': kind, 'text': text})
-        self.size += len(text)
+        event = dict(type=kind, text=text)
+        if title:
+            event['title'] = title
+        self.events.append(event)
+        self.size += len(text) + len(title)
         while len(self.events) > 4096 or self.size > 1048576:
-            self.size -= len(self.events.popleft()['text'])
+            expired = self.events.popleft()
+            self.size -= len(expired['text']) + len(expired.get('title', ''))
+
+    def validate_prompt(self, body: Send) -> None:
+        text = body.text
+        if not text.strip() or text.lstrip().startswith('!') or '\x00' in text:
+            raise HTTPException(400, 'Expected a plain text prompt')
+        if text.lstrip().startswith('/'):
+            token, _, args = text.partition(' ')
+            if (not token.startswith('/') or token[1:] not in self.commands or
+                    not text.isprintable() or args.lstrip().startswith(('/', '!'))):
+                raise HTTPException(400, 'Unsupported or malformed slash command')
+            if not body.confirmed:
+                raise HTTPException(400, 'Confirm the slash command first')
 
     def configure(self, options):
         config = {o['id']: o for o in options}
@@ -111,6 +155,8 @@ class Session:
             self.sid = result['sessionId']
             if not re.fullmatch(r'[a-zA-Z0-9_-]{1,128}', self.sid):
                 raise ValueError('Bad session ID')
+            self.commands = self.early_commands.get(self.sid, {})
+            self.early_commands.clear()
         self.configure(result['configOptions'])
         self.phase = 'idle'
         self.expire_in(IDLE)
@@ -141,12 +187,65 @@ class Session:
             if content.get('type') == 'text' and (kind == 'agent_message_chunk' or self.phase == 'opening'):
                 self.event('text' if kind == 'agent_message_chunk' else 'user', content['text'])
         elif kind in ('tool_call', 'tool_call_update'):
-            title = update.get('title') or update.get('kind') or 'Tool'
-            self.event('tool', f"{title}: {update.get('status') or 'pending'}")
+            self.tool_update(update)
+        elif kind == 'available_commands_update':
+            self.commands = commands_from(update.get('availableCommands'))
+        elif kind == 'plan':
+            for entry in objects(update.get('entries')):
+                status, text = entry.get('status'), entry.get('content')
+                if status in ('pending', 'in_progress', 'completed') and isinstance(text, str):
+                    self.event('plan', f'{status}: {text}')
         elif kind == 'config_option_update':
             self.configure(update['configOptions'])
         elif kind == 'current_mode_update' and update['currentModeId'] != 'default':
             raise ValueError('Unsafe permission mode')
+
+    def tool_update(self, update: dict) -> None:
+        call = update.get('toolCallId')
+        if not isinstance(call, str) or len(call) > 256:
+            call = ''
+        swarm, title = self.tools.get(call, (False, ''))
+        status = update.get('status')
+        if status not in ('pending', 'in_progress', 'completed', 'failed'):
+            status = 'pending'
+        named_swarm = update.get('name') in ('swarm', 'Swarm')
+        # An unknown incremental update may belong to an evicted swarm call.
+        if update.get('sessionUpdate') == 'tool_call_update' and call not in self.tools and not named_swarm:
+            self.event('tool', f'Tool: {status}')
+            return
+        if swarm or named_swarm:
+            # A completed dispatch says nothing about the worker's progress.
+            if not swarm:
+                title = 'Swarm'
+            swarm = True
+            raw = update.get('rawInput')
+            if isinstance(raw, dict):
+                action, worker = raw.get('action'), raw.get('name')
+                if isinstance(action, str) and re.fullmatch(r'[a-zA-Z0-9_-]{1,64}', action):
+                    title = f'Swarm {action}'
+                    if isinstance(worker, str) and re.fullmatch(r'[a-zA-Z0-9_. -]{1,96}', worker):
+                        title += f' ({worker})'
+            self.event('worker', f"{title or 'Swarm'} · tool status: {status}")
+        else:
+            label = update.get('title') or title or update.get('kind') or 'Tool'
+            title = label[:256] if isinstance(label, str) else 'Tool'
+            self.event('tool', f'{title}: {status}')
+            for location in objects(update.get('locations')):
+                self.event('output', location.get('path'), title)
+            for item in objects(update.get('content')):
+                block = item.get('content')
+                if item.get('type') == 'content' and isinstance(block, dict) and block.get('type') == 'text':
+                    self.event('output', block.get('text'), title)
+                elif item.get('type') == 'diff':
+                    path, old, new = item.get('path'), item.get('oldText'), item.get('newText')
+                    if isinstance(path, str) and isinstance(new, str) and (old is None or isinstance(old, str)):
+                        lines = ['-' + line for line in (old or '').splitlines()]
+                        lines.extend('+' + line for line in new.splitlines())
+                        self.event('diff', '\n'.join(lines), path)
+        if call:
+            self.tools[call] = swarm, title
+            if len(self.tools) > 512:
+                self.tools.pop(next(iter(self.tools)))
 
     def ask(self, rid, params):
         options = params['options']
@@ -186,8 +285,15 @@ class Session:
                     else:
                         self.write(id=rid, error=dict(code=-32601, message='Unsupported'))
                     await self.proc.stdin.drain()
-                elif method == 'session/update' and self.sid and params.get('sessionId') == self.sid:
-                    self.update(params['update'])
+                elif method == 'session/update':
+                    update = params['update']
+                    if self.sid and params.get('sessionId') == self.sid:
+                        self.update(update)
+                    elif not self.sid and update.get('sessionUpdate') == 'available_commands_update':
+                        # Notifications can arrive before session/new returns its ID.
+                        sid = params.get('sessionId')
+                        if isinstance(sid, str) and (sid in self.early_commands or len(self.early_commands) < 4):
+                            self.early_commands[sid] = commands_from(update.get('availableCommands'))
         except (ValueError, OSError, KeyError, TypeError, AttributeError, RecursionError, HTTPException):
             pass
         finally:
@@ -219,6 +325,7 @@ class Session:
                         raise HTTPException(409, 'agy did not confirm reasoning level')
                 if self.cancelled:
                     return
+                self.validate_prompt(body)  # Configuration may have changed the command list.
                 self.phase = 'prompt'
                 self.event('user', body.text)
                 result = await self.call('session/prompt', dict(
@@ -328,8 +435,9 @@ async def send(body: Send):
         raise HTTPException(410, 'Reopen the session')
     if s.busy:
         raise HTTPException(409, 'Turn in progress')
-    if body.model not in s.models or not body.text.strip() or body.text.lstrip().startswith(('!', '/')):
-        raise HTTPException(400, 'Choose a listed model and provide a plain text prompt')
+    if body.model not in s.models:
+        raise HTTPException(400, 'Choose a listed model')
+    s.validate_prompt(body)
     s.busy, s.cancelled, s.phase = True, False, 'config'
     s.expire_in(LEASE)
     s.task = asyncio.create_task(s.turn(body))
@@ -347,7 +455,8 @@ async def state(body: State):
     events = list(s.events)[max(0, offset):]
     if offset < 0:
         events.insert(0, dict(type='status', text='Earlier events expired'))
-    return dict(events=events, cursor=s.cursor, model=s.model, busy=s.busy, permission=s.permission)
+    return dict(events=events, cursor=s.cursor, model=s.model, busy=s.busy, permission=s.permission,
+                commands=list(s.commands.values()))
 
 
 @router.post('/permission')
