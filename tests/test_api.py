@@ -73,6 +73,63 @@ class Backend(unittest.TestCase):
         self.assertIsNotNone(proc.returncode)
         self.post('state',404,handle=h,since=0)
 
+    def test_command_revoked_during_model_change(self):
+        h = self.post('open', cwd=self.cwd, resume='native')['handle']
+        self.post('send', handle=h, model='two', text='/swarm check tests', confirmed=True)
+        state = self.poll(h, False)
+        self.assertEqual(state['commands'], [])
+        self.assertEqual([e['type'] for e in state['events']], ['user', 'error'])
+        self.assertIn('slash command', state['events'][-1]['text'])
+
+    def test_swarm_metadata_only(self):
+        s = api.Session('native')
+        for raw in (dict(action='create', title='hidden'), dict(action='wait', name='tester')):
+            s.update(dict(sessionUpdate='tool_call_update', name='swarm', kind='other',
+                          rawInput=raw, status='completed', title='hidden', rawOutput='hidden'))
+        self.assertEqual(list(s.events), [
+            dict(type='worker', text='Swarm create · tool status: completed'),
+            dict(type='worker', text='Swarm wait (tester) · tool status: completed')])
+
+    def test_late_swarm_updates_remain_private(self):
+        s = api.Session('native')
+        s.update(dict(sessionUpdate='tool_call', toolCallId='private', name='swarm'))
+        for i in range(512):
+            s.update(dict(sessionUpdate='tool_call', toolCallId=str(i), title='Read'))
+        for _ in range(2):
+            s.update(dict(sessionUpdate='tool_call_update', toolCallId='private',
+                          title='private title', content=[dict(type='content',
+                          content=dict(type='text', text='private brief'))]))
+        self.assertNotIn('private', str(s.events))
+
+    def test_swarm(self):
+        h = self.post('open', cwd=self.cwd)['handle']
+        self.assertEqual(self.poll(h, False)['commands'], [
+            dict(name='swarm', description='Parallel tasks', hint=''),
+            dict(name='run-workflow', description='Workflow', hint='task')])
+        body = dict(handle=h, model='one', text='/swarm check tests')
+        self.post('send', 400, **body)
+        self.post('send', 422, **body, confirmed='true')
+        for text in ('/shell ls', '!ls', '/bang', '/schedule', '/goal', '/dup', '/other',
+                     '/sw', '//swarm', '/swarm;ls', ' /swarm', '/swarm\tcheck', '/swarm\n!ls',
+                     '/swarm /goal', '/swarm !ls', '/swarm\x00'):
+            with self.subTest(text=text):
+                self.post('send', 400, handle=h, model='one', text=text, confirmed=True)
+        self.post('send', **body, confirmed=True)
+        state = self.poll(h, True)
+        self.assertEqual(state['commands'], [])
+        events = state['events']
+        self.assertNotIn('hidden', str(events))
+        self.assertEqual([e['text'] for e in events if e['type'] == 'worker'], [
+            'Swarm dispatch (reviewer) · tool status: pending',
+            'Swarm dispatch (reviewer) · tool status: completed'])
+        self.assertIn(dict(type='output', title='Edit', text='Result'), events)
+        self.assertIn(dict(type='output', title='Edit', text='sample.py'), events)
+        self.assertIn(dict(type='diff', title='sample.py', text='-before\n+after'), events)
+        self.assertIn(dict(type='plan', text='in_progress: Check tests'), events)
+        self.post('permission', handle=h, id=state['permission']['id'], allow=False)
+        self.assertEqual(self.poll(h, False, state['cursor'])['events'][0]['text'], 'no: completed')
+        self.post('send', 400, **body, confirmed=True)
+
     def test_resume(self):
         self.assertNotIn('private', str(self.post('open',502,cwd=self.cwd,resume='unknown')))
         self.assertFalse(api.sessions)
